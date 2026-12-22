@@ -1,0 +1,18 @@
+# Never commit large model weights, binaries, raw STIX dumps, or personal configs
+*.gguf
+*.bin
+*.safetensors
+*.exe
+*.dll
+*.zip
+*.log
+*.bak*
+.env
+.claude.json
+data/
+models/
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+Thumbs.db
