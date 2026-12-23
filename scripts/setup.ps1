@@ -50,7 +50,7 @@ if (-not $py -or $py -match "WindowsApps") {
 }
 if (-not $py) { throw "Python 3.10+ not found. Install via: winget install Python.Python.3.12" }
 
-& $py -m pip install --quiet pandas numpy pyarrow scikit-learn
+& $py -m pip install --quiet pandas numpy pyarrow scikit-learn dpkt
 
 $stixPath = "$llamaDir\data\mitre\enterprise-attack.json"
 curl.exe -L -f -sS -o $stixPath "https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack.json"

@@ -1,72 +1,63 @@
 ---
 name: ids-mitre-dataset
-description: Research-grade workflow to synthesize, label, and audit defensive IDS (Intrusion Detection System) training datasets by augmenting a benign baseline dataset with realistic MITRE ATT&CK mapped attack telemetry, multi-stage campaigns, and stealth variants—while preventing CICIDS2017/UNSW-NB15-style flow invariant violations and data leakage. Use whenever the user asks to generate, inject, label, or audit synthetic attack datasets on top of a benign IDS dataset.
+description: Research-grade workflow to inspect PCAP/tabular benign IDS baselines, synthesize MITRE ATT&CK v20.1 labeled datasets (with multi-stage campaigns, disjoint footholds, topology-faithful service pairs, and wire-faithful stealth variants), and pass 3-layer schema, categorical/service-pair leakage, IAT-duration physics, flow invariant, and behavioral RandomForest audits using mitre-ids MCP tools. Trigger on /ids-etiketle or any IDS dataset labeling/augmentation task.
 ---
 
 # Research-Grade IDS Dataset Synthesis & MITRE ATT&CK Labeling
 
-Build realistic, statistically faithful, MITRE ATT&CK labeled IDS training and evaluation datasets on top of an existing benign baseline—explicitly avoiding the known structural flaws of legacy benchmarks (CICIDS2017, UNSW-NB15, naive GAN/SMOTE oversampling).
+Build realistic, statistically faithful, MITRE ATT&CK v20.1 labeled IDS training and evaluation datasets on top of an existing benign baseline—explicitly avoiding legacy benchmark flaws (CICIDS2017/UNSW-NB15 single-attacker-IP bias, fabricated ports or host-service mismatches, self-traffic loops, IAT-duration physics errors, and trivially separable synthetic distributions).
 
 ## Scope & Defensive Boundaries
-- Operate strictly in **offline ML data engineering & telemetry/feature synthesis** (NetFlow/Zeek/Suricata tabular flows, HTTP/WAF logs, Host/Sysmon/EDR structured telemetry).
-- Synthesize **behavioral feature distributions, session timelines, and anonymized telemetry records** for IDS training and adversarial robustness testing—never live exploit code, weaponized malware, or active attacks against real hosts.
+- Operate strictly in **offline ML data engineering & telemetry/feature synthesis** (PCAP flow extraction, NetFlow/Zeek/Suricata tabular flows, HTTP/WAF logs, Host/Sysmon structured telemetry).
+- Synthesize **behavioral feature distributions, session timelines, and anonymized telemetry records** for IDS training and evaluation—never live exploit code, weaponized malware, or active attacks against real hosts.
 
 ---
 
 ## 5-Phase Engineering Workflow
 
 ### Phase 1: Profile Benign Baseline & Enforce Split-First Discipline
-1. Always call `dataset_inspect` on the user's benign file (`.csv`, `.parquet`, `.jsonl`, `.json`) first.
-2. Identify the sensor domain and feature semantics:
-   - **NIDS / Flow Tabular:** duration, fwd/bwd packet & byte counts, byte/pkt rates, packet length min/mean/max/std, IAT min/mean/max/std, TCP flag counts, ports, protocol.
-   - **Application / HTTP Log IDS:** method, path depth/entropy, status code distribution, request/response size, requests-per-second, user-agent diversity.
-   - **HIDS / Host & Sysmon Telemetry:** event IDs, parent-child process chains, command-line length/entropy, logon types, file/registry touch rates.
-3. **Strict Anti-Leakage Split-First Rule:**
-   - Partition the real benign dataset into **`train` / `val` / `test`** (chronological split if timestamps exist; otherwise stratified/grouped by host/session) **BEFORE** fitting empirical distributions or synthesizing attack rows.
-   - Fit attack-baseline reference statistics for `train` attacks only from benign `train`, and inject independent attack campaigns into `val` and `test` (never synthesize globally and split afterward).
-4. **Metadata Sanitization:**
-   - Never assign hardcoded "attacker-only" IP ranges, static ephemeral ports, or out-of-range timestamps to synthetic attacks. Draw host/IP/time metadata from the **same distributions and overlapping time windows** as the benign baseline.
+1. Always inspect the user's benign input first:
+   - If the input is a **`.pcap` / `.pcapng` file or PCAP directory**, call `pcap_inspect` (or `dataset_inspect`) to inspect protocols, VLANs, top hosts/ports, packet length stats, and duration—then call `pcap_to_flows` to extract a clean bidirectional NIDS flow table (`.parquet` / `.csv`) before modeling.
+   - If the input is tabular/log (`.csv`, `.parquet`, `.jsonl`, `.json`), call `dataset_inspect`.
+2. **Strict Anti-Leakage Split-First Rule:**
+   - Partition the real benign dataset chronologically into **`train` (70%) / `val` (15%) / `test` (15%)** **BEFORE** fitting any calibration statistics or synthesizing attack rows.
+   - Calibrate ALL synthetic attack parameters (IPs, VLANs, `(dst_ip, dst_port)` service maps, packet-length bounds, `bwd_pkts` ratios, micro-burst IAT pools) **from the benign `train` split ONLY**.
+3. **Zero Metadata / Topology / Categorical Leakage Rules (CRITICAL):**
+   - **NEVER hardcode a single attacker `src_ip`!** Select **multiple disjoint compromised host IPs** from the benign `src_ip` pool (spanning multiple VLANs if benign has multiple VLANs), with **disjoint foothold IPs for `train`, `val`, and `test`** so the IDS cannot memorize attacker IPs.
+   - **NEVER generate self-traffic (`src_ip == dst_ip`)** when benign has zero self-loops, and **ALWAYS assign each `src_ip` its exact observed `vlan_id`** from benign `train`.
+   - **Enforce `(dst_ip, dst_port)` Service-Pair Topology Fidelity:** Never invent ports absent from benign `train` AND never pair a service port with a host that does not serve it in benign `train`!
+     - Extract real `(dst_ip, dst_port)` pairs per protocol from benign `train` (e.g., auth services `(dc-01, 88/389/636/445)` or `(fs-01, 445)`, external HTTPS `(198.18.x.x, 443)` — NEVER send internal-only port `8443` to external hosts that only speak `443`, and NEVER brute-force Kerberos/LDAP against workstations!).
+     - Only Discovery (`T1046`) may probe arbitrary benign-observed service ports across internal server IPs; all non-discovery techniques (`T1110`, `T1071.*`, `T1041`, `T1498.*`, etc.) MUST target real benign-observed `(dst_ip, dst_port)` service pairs.
+   - Keep `split` attack prevalence realistic: **`train` >= `val` >= `test`** (e.g., `train ~12-15%`, `val ~10-12%`, `test ~8-11%`) — ALWAYS pass each split's planned count into the generator!
 
-### Phase 2: Grounded MITRE ATT&CK Campaign Design (Avoid the "Checklist" Fallacy)
-1. Use the local `mitre-ids` MCP server (`mitre_list_tactics`, `mitre_search_techniques`, `mitre_get_technique` — backed by official local STIX `v20.1` data) to choose techniques whose **Data Components** match what the benign dataset's columns can actually observe.
-   - **Never invent or guess `TAxxxx` / `Txxxx` IDs.** Verify every single ID via `mitre_get_technique`.
-2. **Avoid isolated atomic-only signatures:** Design **both** standalone attack scenarios **and** chronological **multi-stage kill-chain campaigns** linked by a `campaign_id` (for example: Discovery → Credential Access → Lateral Movement → C2/Exfiltration), with realistic inter-stage dwell times woven into benign background traffic.
-3. **Include Difficulty Tiers (`noisy` vs `stealth` / `low-and-slow`):**
-   - Generate at least two behavioral intensity tiers per technique (`noisy` textbook bursts AND `stealth` / low-and-slow / mimicry variants whose feature tails overlap partially with benign traffic) so the IDS learns true decision boundaries rather than trivial hard thresholds.
+### Phase 2: Grounded MITRE ATT&CK v20.1 Multi-Stage Campaign Design
+1. Use the local `mitre-ids` MCP server (`mitre_list_tactics`, `mitre_search_techniques`, `mitre_get_technique` — backed by official local STIX `v20.1`) to choose 4–6 techniques whose **Data Components** match the dataset's observable columns (`Network Traffic Flow` for NIDS flows).
+   - **Never guess `TAxxxx` / `Txxxx` IDs.** Verify every ID via `mitre_get_technique`.
+2. **Enforce True Kill-Chain Continuity:**
+   - Link chronological stages inside a campaign (`campaign_id`): e.g. `T1046` (TCP SYN + UDP Discovery against internal servers) → `T1110` (Brute Force targeting real discovered auth `(dst_ip, dst_port)` pairs) → `T1071.001` (**periodic ±15% jitter** HTTPS C2 beacon to a **persistent external `(c2_ip, c2_port)` pair observed in benign**, e.g., `:443`) → `T1041` (Exfiltration to the **SAME persistent `(c2_ip, c2_port)`**), plus parallel `T1498.001` (Direct Network Flood targeting a real internal `(server_ip, service_port)` pair).
+3. **Include Two Difficulty Tiers (`noisy` + `stealth`):**
+   - `noisy`: clear behavioral anomaly (high rate, burst sweep, sustained exfil).
+   - `stealth`: **anchored directly on perturbed real benign `train` flows** (scaling duration/packets/bytes subtly while recomputing EVERY derived rate and IAT invariant from the final `duration_sec` and `total_pkts`) so the IDS learns real behavioral boundaries instead of trivial thresholds.
 
-### Phase 3: Protocol & Arithmetic Invariant Enforcement
-Tabular generators frequently fail by producing mathematically impossible rows. Your Python synthesis pipeline MUST enforce hard physical/protocol invariants deterministically after sampling:
-- **Arithmetic Consistency:**
-  - `total_pkts = fwd_pkts + bwd_pkts`, `total_bytes = fwd_bytes + bwd_bytes`
-  - `bytes_per_sec = total_bytes / max(duration_sec, eps)` and `pkts_per_sec = total_pkts / max(duration_sec, eps)`
-  - `pkt_len_min <= pkt_len_mean <= pkt_len_max` (and same ordering for IAT `min <= mean <= max`)
-  - If `bwd_pkts == 0`, then `bwd_bytes == 0` and backward length/IAT stats must be `0`.
-- **Protocol State Machine Rules (for TCP/UDP/ICMP flows):**
-  - TCP flag counts (SYN, ACK, FIN, RST, PSH, URG) cannot exceed total packet counts and must be `0` for UDP/ICMP flows.
-  - Non-negative bounds on durations, counts, lengths, and rates; zero `NaN`/`Inf` in derived ratios.
-- **Natural Noise & Jitter:**
-  - Never emit constant magic numbers (e.g., identical `536`-byte payloads or exact `1.000s` IATs) — add realistic log-normal / gamma jitter calibrated to the benign baseline's variance.
+### Phase 3: Wire-Level Fidelity & Hard Invariant Enforcement
+Calibrate synthetic flows to the real capture's wire-level physics:
+- **Wire-Level Realism:** Match real TCP control frame sizes (`pkt_len_min` ~`58–74 B`, e.g., `70 B` for 802.1Q), real TCP MSS (`pkt_len_max` = `1518 B` for multi-segment flows), empirical `bwd_pkts > 0` ratio (important on SPAN/VLAN mirrors!), realistic micro-burst `iat_min_ms`, and `tcp_urg_cnt = 0` if benign has zero URG packets.
+- **Hard Arithmetic, IAT Physics & Protocol Invariants (assert before write):**
+  - `src_ip != dst_ip` (no synthetic self-loops) and `vlan_id` matches `src_ip`'s benign VLAN
+  - `total_pkts == fwd_pkts + bwd_pkts` and `total_bytes == fwd_bytes + bwd_bytes`
+  - `bwd_pkts == 0` iff `bwd_bytes == 0`
+  - `bytes_per_sec == total_bytes / max(duration_sec, 1e-6)` and `pkts_per_sec == total_pkts / max(duration_sec, 1e-6)`
+  - `pkt_len_min <= pkt_len_mean <= pkt_len_max`
+  - **Exact IAT–Duration Physics (including stealth!):** When `total_pkts <= 1`, set `iat_min_ms = iat_mean_ms = iat_max_ms = iat_std_ms = 0.0`. When `total_pkts >= 2`, ALWAYS recompute `iat_mean_ms = (duration_sec * 1000.0) / (total_pkts - 1)` from the final `duration_sec` and `total_pkts` (NEVER independently scale `ref_row["iat_mean_ms"]`!), and strictly enforce `0 <= iat_min_ms <= iat_mean_ms <= iat_max_ms <= duration_sec * 1000.0` (a single gap can NEVER exceed flow duration!).
+  - `duration_sec >= 0`, `flow_end_ts >= flow_start_ts`, zero `NaN`/`Inf`
+  - For non-TCP flows (`UDP`/`ICMP`), all 6 TCP flag counts MUST be `0`; for TCP, every flag count `<= total_pkts`.
 
-### Phase 4: Reproducible Python Synthesis Pipeline & Standard Schema
-Write a clean, modular, deterministic (`np.random.default_rng(seed)`) Python generator script (using `pandas`, `numpy`, `pyarrow`) that:
-1. Preserves **every** original benign feature column with identical names and dtypes.
-2. Appends standardized label & provenance columns:
-   - `label`: `benign` or `attack`
-   - `mitre_tactic_id`: official `TAxxxx` (`NONE` for benign)
-   - `mitre_tactic_name`: official tactic name (`NONE` for benign)
-   - `mitre_technique_id`: official `Txxxx` or `Txxxx.xxx` (`NONE` for benign)
-   - `mitre_technique_name`: official technique name (`NONE` for benign)
-   - `campaign_id`: campaign/session group ID (`NONE` for benign)
-   - `difficulty_tier`: `benign`, `noisy`, or `stealth`
-   - `is_synthetic`: `false` for original benign rows, `true` for synthetic rows
-   - `split`: `train`, `val`, or `test`
-3. Maintains realistic class proportions (avoid extreme 50/50 unrealistic ratios in `test`; keep `test` closer to realistic low base-rate prevalence, or provide balanced `train` + realistic `test`).
+### Phase 4: Reproducible Seeded Generator & Standard Schema
+Write a deterministic (`np.random.default_rng(seed)`) Python generator script (supporting an env var override for sandbox/host paths) outputting `.parquet` and `.csv`, preserving all original benign columns unmodified and appending:
+- `label` (`benign` / `attack`), `mitre_tactic_id`, `mitre_tactic_name`, `mitre_technique_id`, `mitre_technique_name`, `campaign_id`, `difficulty_tier` (`benign`/`noisy`/`stealth`), `is_synthetic` (`false`/`true`), `split` (`train`/`val`/`test`).
 
-### Phase 5: Mandatory 3-Layer Quality Gate
-Before finalizing any generated dataset, run BOTH validation MCP tools and fix every error/leakage flag:
-1. **`dataset_validate_labels`** (with `reference_benign_path` set to the original benign dataset):
-   - Verifies `status == "PASS"`, 100% valid official MITRE ATT&CK v20.1 tactic/technique IDs, zero missing benign columns, clean `NaN`/`Inf` counts, and class distribution.
-2. **`dataset_audit_leakage`**:
-   - Computes single-feature ROC-AUC shortcut scores across all columns (flags any individual column with AUC ≥ 0.97 that allows trivial shortcut cheating!).
-   - Checks invariant violations (negative durations/counts/bytes, `min > max` ordering bugs, zero-variance attack artifacts, and train/test duplicate row leakage).
-3. **Iterate if Leaky:** If `dataset_audit_leakage` flags a trivial single-feature shortcut (e.g., timestamp, port, or overly extreme synthetic feature shift), adjust the generator's feature overlap/jitter and re-run until the audit is clean. Report final metrics, technique breakdown, and audit summary concisely in Turkish.
+### Phase 5: Mandatory 3-Layer Quality Gate (Must Pass Both Tools!)
+Run BOTH MCP tools on the generated `.parquet` file:
+1. **`dataset_validate_labels`** (with `reference_benign_path` set to the original benign file): must return `status == "PASS"`, 0 errors, 100% valid ATT&CK v20.1 IDs, 0 missing benign columns.
+2. **`dataset_audit_leakage`**: checks single-feature numeric AUC (`< 0.97`), **categorical IP/port/VLAN leakage**, **non-discovery `(dst_ip, dst_port)` unseen service-pair leakage**, **self-traffic (`src_ip == dst_ip`)**, **VLAN-to-host consistency**, **IAT–duration telescoping-sum and upper-bound physics**, **split prevalence ordering**, flow invariants (`invariant_violations == []`), train/test row overlap (`0`), and **behavioral-only RandomForest Test ROC-AUC (`< 0.995`)**.
+3. **Iterate Until Clean & Report Ground Truth:** If ANY flag (`shortcut_leakage_flags`, `categorical_leakage_flags`, `invariant_violations`, or `behavioral_rf_audit.suspiciously_perfect`) fires, fix the generator, re-run, and re-audit until BOTH tools return `status == "PASS"`. Summarize the actual observed values printed from the final parquet (exact counts, footholds, actual C2 `(ip, port)`, audit metrics) clearly in Turkish.

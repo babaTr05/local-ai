@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Local MCP server for defensive IDS dataset engineering + official MITRE ATT&CK lookup
+// Local MCP server for defensive IDS dataset engineering + official MITRE ATT&CK lookup + PCAP analysis
 // Zero external dependencies; reads local STIX index at %LLAMA_CPP_DIR%\data\mitre\attack-index.json
 
 import fs from 'node:fs';
@@ -42,13 +42,13 @@ const TOOLS = [
   {
     name: 'mitre_search_techniques',
     description:
-      'Search official MITRE ATT&CK Enterprise techniques and sub-techniques by keyword, tactic, IDS data source (e.g. "Network Traffic", "Command", "Process"), or platform.',
+      'Search official MITRE ATT&CK Enterprise techniques and sub-techniques by keyword, tactic, IDS data source (e.g. "Network Traffic Flow", "Command", "Process"), or platform.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Optional keyword to match in ID, name, or description.' },
         tactic: { type: 'string', description: 'Optional tactic ID (e.g. TA0007) or shortname (e.g. discovery, credential-access).' },
-        data_source: { type: 'string', description: 'Optional data source filter (e.g. "Network Traffic", "Process", "Logon Session", "File").' },
+        data_source: { type: 'string', description: 'Optional data source filter (e.g. "Network Traffic Flow", "Process", "Logon Session", "File").' },
         platform: { type: 'string', description: 'Optional platform filter (e.g. "Windows", "Linux", "Network Devices").' },
         limit: { type: 'integer', description: 'Max results to return (default 15, max 50).' },
       },
@@ -67,13 +67,41 @@ const TOOLS = [
     },
   },
   {
-    name: 'dataset_inspect',
+    name: 'pcap_inspect',
     description:
-      'Inspect a local IDS dataset file (.csv, .parquet, .jsonl, .json): returns schema, dtypes, null counts, numeric min/p50/p95/max/mean/std, top categorical values, duplicate count, and sample rows.',
+      'Inspect a .pcap / .pcapng file or a directory of PCAP files: returns packet counts, time span, protocol distribution, VLANs, top IPs/ports, TCP flags, packet length stats, and sample packets.',
     inputSchema: {
       type: 'object',
       properties: {
-        file_path: { type: 'string', description: 'Absolute path to the dataset file.' },
+        file_path: { type: 'string', description: 'Absolute path to a .pcap/.pcapng file or directory containing PCAP files.' },
+        max_packets: { type: 'integer', description: 'Maximum packets to scan (default 200000).' },
+      },
+      required: ['file_path'],
+    },
+  },
+  {
+    name: 'pcap_to_flows',
+    description:
+      'Extract bidirectional NIDS flow features (duration, fwd/bwd pkts & bytes, rates, packet length stats, IAT stats, TCP flags, VLAN) from a .pcap/.pcapng file or directory into a .parquet, .csv, or .jsonl dataset.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        input_path: { type: 'string', description: 'Absolute path to a .pcap/.pcapng file or directory of PCAP files.' },
+        output_path: { type: 'string', description: 'Absolute output file path ending in .parquet, .csv, or .jsonl.' },
+        idle_timeout_sec: { type: 'number', description: 'Flow idle timeout in seconds (default 60).' },
+        default_label: { type: 'string', description: 'Default label value for extracted flows (default "benign").' },
+      },
+      required: ['input_path', 'output_path'],
+    },
+  },
+  {
+    name: 'dataset_inspect',
+    description:
+      'Inspect a local IDS dataset (.csv, .parquet, .jsonl, .json, or .pcap/.pcapng file/dir): returns schema, dtypes, null counts, numeric min/p50/p95/max/mean/std, top categorical values, duplicate count, and sample rows (or PCAP summary).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Absolute path to the dataset file or PCAP directory.' },
         sample_rows: { type: 'integer', description: 'Number of sample rows to include (default 5, max 20).' },
       },
       required: ['file_path'],
@@ -97,7 +125,7 @@ const TOOLS = [
   {
     name: 'dataset_audit_leakage',
     description:
-      'Audit a labeled IDS dataset for synthetic shortcut-learning leakage and flow/telemetry invariant violations: flags single features with ROC-AUC >= threshold (default 0.97), constant attack-only feature artifacts, negative durations/counts, min>max errors, and train/test row overlap.',
+      'Audit a labeled IDS dataset for synthetic shortcut-learning leakage and flow/telemetry invariant violations: flags single features with ROC-AUC >= threshold (default 0.97), categorical IP/port/VLAN leakage, non-discovery (dst_ip, dst_port) unseen service-pair leakage, self-traffic (src_ip==dst_ip), VLAN-to-host mismatch, IAT-duration physics violations (iat_mean_ms vs duration/(pkts-1) and iat_max_ms > duration), split-prevalence inversion, behavioral-only RandomForest Test ROC-AUC >= 0.995, constant attack-only feature artifacts, negative durations/counts, min>max errors, and train/test row overlap.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -211,7 +239,7 @@ async function handleMessage(msg) {
         result: {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'mitre-ids', version: '1.0.0' },
+          serverInfo: { name: 'mitre-ids', version: '1.1.0' },
         },
       });
     } else if (method === 'ping') {
@@ -225,7 +253,17 @@ async function handleMessage(msg) {
       if (name === 'mitre_list_tactics') text = handleListTactics();
       else if (name === 'mitre_search_techniques') text = handleSearchTechniques(args);
       else if (name === 'mitre_get_technique') text = handleGetTechnique(args);
-      else if (name === 'dataset_inspect') {
+      else if (name === 'pcap_inspect') {
+        text = await runPythonHelper({ action: 'pcap_inspect', file_path: args.file_path, max_packets: args.max_packets || 200000 });
+      } else if (name === 'pcap_to_flows') {
+        text = await runPythonHelper({
+          action: 'pcap_to_flows',
+          input_path: args.input_path,
+          output_path: args.output_path,
+          idle_timeout_sec: args.idle_timeout_sec ?? 60.0,
+          default_label: args.default_label || 'benign',
+        });
+      } else if (name === 'dataset_inspect') {
         text = await runPythonHelper({ action: 'inspect', file_path: args.file_path, sample_rows: args.sample_rows || 5 });
       } else if (name === 'dataset_validate_labels') {
         text = await runPythonHelper({

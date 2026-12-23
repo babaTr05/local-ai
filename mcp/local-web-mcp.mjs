@@ -198,6 +198,27 @@ async function handleLlamaStatus() {
     if (first?.meta?.n_ctx) nCtx = Number(first.meta.n_ctx);
   } catch {}
 
+  let slotTokens = 0;
+  let cachedTokens = 0;
+  let activeSlots = 0;
+  try {
+    const sRes = await fetchWithTimeout('http://127.0.0.1:8080/slots', 2000);
+    if (sRes.ok) {
+      const slots = await sRes.json();
+      if (Array.isArray(slots)) {
+        for (const sl of slots) {
+          if (sl.n_ctx) nCtx = Number(sl.n_ctx);
+          if (sl.is_processing) activeSlots++;
+          const pt = Number(sl.n_prompt_tokens) || 0;
+          const pc = Number(sl.n_prompt_tokens_cache) || 0;
+          const dec = Number(sl.next_token?.[0]?.n_decoded) || 0;
+          if (pt + dec > slotTokens) slotTokens = pt + dec;
+          if (pc > cachedTokens) cachedTokens = pc;
+        }
+      }
+    }
+  } catch {}
+
   try {
     const metRes = await fetchWithTimeout('http://127.0.0.1:8080/metrics', 2000);
     if (metRes.ok) {
@@ -206,14 +227,21 @@ async function handleLlamaStatus() {
         const m = text.match(new RegExp('^' + name + '(?:\\{[^}]*\\})?\\s+([0-9.eE+-]+)', 'm'));
         return m ? Number(m[1]) : null;
       };
-      const kvTok = getM('llamacpp:kv_cache_tokens');
-      const kvRatio = getM('llamacpp:kv_cache_usage_ratio');
-      const evalTps = getM('llamacpp:predicted_tokens_seconds');
-      const promptTps = getM('llamacpp:prompt_tokens_seconds');
-      const pct = kvRatio !== null ? (kvRatio * 100).toFixed(1) : kvTok !== null ? ((kvTok / nCtx) * 100).toFixed(1) : '0.0';
-      lines.push(`Context / KV Cache: ${kvTok ?? 0} / ${nCtx} tokens (${pct}%)`);
-      if (promptTps !== null) lines.push(`Prompt Eval Speed: ${promptTps.toFixed(2)} tok/s`);
-      if (evalTps !== null) lines.push(`Generation Speed: ${evalTps.toFixed(2)} tok/s`);
+      const nMax = getM('llamacpp:n_tokens_max') || 0;
+      const dispTok = slotTokens > 0 ? slotTokens : nMax;
+      const pct = nCtx > 0 ? ((dispTok / nCtx) * 100).toFixed(1) : '0.0';
+      const label = slotTokens > 0 ? 'live' : 'session peak / idle';
+      lines.push(`Context / KV Cache: ${dispTok} / ${nCtx} tokens (${pct}%, ${label}; active slots: ${activeSlots})`);
+      if (cachedTokens > 0) lines.push(`Active KV Cache Hit: ${cachedTokens} tokens`);
+
+      const eLive = getM('llamacpp:predicted_tokens_seconds');
+      const eTot = getM('llamacpp:tokens_predicted_total');
+      const eSec = getM('llamacpp:tokens_predicted_seconds_total');
+      const pTot = getM('llamacpp:prompt_tokens_total');
+      const pSec = getM('llamacpp:prompt_seconds_total');
+      if (pTot && pSec && pSec > 0) lines.push(`Prompt Eval Speed (session avg): ${(pTot / pSec).toFixed(2)} tok/s`);
+      if (eLive && eLive > 0) lines.push(`Generation Speed (live): ${eLive.toFixed(2)} tok/s`);
+      if (eTot && eSec && eSec > 0) lines.push(`Generation Speed (session avg): ${(eTot / eSec).toFixed(2)} tok/s (${eTot} tokens)`);
     }
   } catch {}
 

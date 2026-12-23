@@ -1,4 +1,4 @@
-# Canli Context, Hiz ve VRAM Monitoru (her 2 saniyede guncellenir)
+# Canli Context, Hiz ve VRAM Monitoru (llama.cpp b13602+ /slots + /metrics uyumlu)
 $Host.UI.RawUI.WindowTitle = "llama.cpp Canli Monitor (127.0.0.1:8080)"
 
 function Draw-Bar([double]$pct, [int]$width = 28) {
@@ -15,7 +15,6 @@ while ($true) {
   Write-Host "============================================================" -ForegroundColor Cyan
   Write-Host ""
 
-  # 1. Server & Model status
   $healthy = $false
   try {
     $h = Invoke-RestMethod -Uri "http://127.0.0.1:8080/health" -TimeoutSec 2 -ErrorAction Stop
@@ -24,14 +23,38 @@ while ($true) {
 
   if ($healthy) {
     Write-Host "  Sunucu Durumu : " -NoNewline; Write-Host "CALISIYOR (OK)" -ForegroundColor Green
+    $nCtx = 131072
     try {
       $models = Invoke-RestMethod -Uri "http://127.0.0.1:8080/v1/models" -TimeoutSec 2 -ErrorAction Stop
       $mId = if ($models.data -and $models.data.Count -gt 0) { Split-Path $models.data[0].id -Leaf } else { "Bilinmiyor" }
-      $nCtx = if ($models.data[0].meta.n_ctx) { [int]$models.data[0].meta.n_ctx } else { 131072 }
+      if ($models.data[0].meta.n_ctx) { $nCtx = [int]$models.data[0].meta.n_ctx }
       Write-Host ("  Aktif Model   : " + $mId) -ForegroundColor White
-    } catch { $nCtx = 131072 }
+    } catch {}
 
-    # 2. Metrics (KV cache & tok/s)
+    # 1. Live /slots info (real active n_prompt_tokens + n_decoded per slot)
+    $activeSlots = 0
+    $curTokens = 0
+    $cachedTokens = 0
+    try {
+      $slots = Invoke-RestMethod -Uri "http://127.0.0.1:8080/slots" -TimeoutSec 2 -ErrorAction Stop
+      foreach ($sl in $slots) {
+        if ($sl.n_ctx) { $nCtx = [int]$sl.n_ctx }
+        $pt = if ($sl.n_prompt_tokens) { [int]$sl.n_prompt_tokens } else { 0 }
+        $pc = if ($sl.n_prompt_tokens_cache) { [int]$sl.n_prompt_tokens_cache } else { 0 }
+        $dec = if ($sl.next_token -and $sl.next_token.Count -gt 0 -and $sl.next_token[0].n_decoded) { [int]$sl.next_token[0].n_decoded } else { 0 }
+        $tot = $pt + $dec
+        if ($sl.is_processing) { $activeSlots++ }
+        if ($tot -gt $curTokens) { $curTokens = $tot }
+        if ($pc -gt $cachedTokens) { $cachedTokens = $pc }
+      }
+    } catch {}
+
+    # 2. /metrics info (b13602 counters: n_tokens_max + live/avg tok/s)
+    $peakTokens = 0
+    $liveEval = 0.0
+    $avgEval = 0.0
+    $avgPrompt = 0.0
+    $reqsProc = $activeSlots
     try {
       $mText = (Invoke-WebRequest -Uri "http://127.0.0.1:8080/metrics" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop).Content
       $getM = {
@@ -39,23 +62,34 @@ while ($true) {
         if ($mText -match "(?m)^$name(?:\{[^}]*\})?\s+([0-9\.eE\+\-]+)") { return [double]$Matches[1] }
         return $null
       }
-      $kvTok = & $getM "llamacpp:kv_cache_tokens"
-      $kvRatio = & $getM "llamacpp:kv_cache_usage_ratio"
-      $evalTps = & $getM "llamacpp:predicted_tokens_seconds"
-      $promptTps = & $getM "llamacpp:prompt_tokens_seconds"
-      $reqsProc = & $getM "llamacpp:requests_processing"
+      $nMax = & $getM "llamacpp:n_tokens_max"
+      if ($null -ne $nMax) { $peakTokens = [int]$nMax }
+      $eLive = & $getM "llamacpp:predicted_tokens_seconds"
+      if ($null -ne $eLive) { $liveEval = $eLive }
+      $eTot = & $getM "llamacpp:tokens_predicted_total"
+      $eSec = & $getM "llamacpp:tokens_predicted_seconds_total"
+      if ($eTot -and $eSec -and $eSec -gt 0) { $avgEval = $eTot / $eSec }
+      $pTot = & $getM "llamacpp:prompt_tokens_total"
+      $pSec = & $getM "llamacpp:prompt_seconds_total"
+      if ($pTot -and $pSec -and $pSec -gt 0) { $avgPrompt = $pTot / $pSec }
+      $rp = & $getM "llamacpp:requests_processing"
+      if ($null -ne $rp) { $reqsProc = [int]$rp }
+    } catch {}
 
-      $pct = if ($null -ne $kvRatio) { [math]::Round($kvRatio * 100, 1) } elseif ($null -ne $kvTok -and $nCtx -gt 0) { [math]::Round(($kvTok / $nCtx) * 100, 1) } else { 0.0 }
-      $usedStr = if ($null -ne $kvTok) { [int]$kvTok } else { 0 }
+    $dispTokens = if ($curTokens -gt 0) { $curTokens } else { $peakTokens }
+    $modeLabel = if ($curTokens -gt 0) { "Canli" } elseif ($peakTokens -gt 0) { "Oturum Zirve (Bosta)" } else { "Bos" }
+    $pct = if ($nCtx -gt 0) { [math]::Round(($dispTokens / $nCtx) * 100, 1) } else { 0.0 }
 
-      Write-Host ""
-      Write-Host ("  Context / KV  : " + (Draw-Bar $pct) + " " + $pct + "% (" + $usedStr + " / " + $nCtx + " tok)") -ForegroundColor Yellow
-      Write-Host ("  Prompt Hizi   : " + $(if ($promptTps) { [math]::Round($promptTps, 2).ToString() + " tok/s" } else { "-" }))
-      Write-Host ("  Uretim Hizi   : " + $(if ($evalTps) { [math]::Round($evalTps, 2).ToString() + " tok/s" } else { "-" })) -ForegroundColor Green
-      Write-Host ("  Aktif Istek   : " + $(if ($null -ne $reqsProc) { [int]$reqsProc } else { 0 }))
-    } catch {
-      Write-Host "  Metrikler     : (--metrics okunamadi)" -ForegroundColor DarkYellow
+    Write-Host ""
+    Write-Host ("  Context / KV  : " + (Draw-Bar $pct) + " " + $pct + "% (" + $dispTokens + " / " + $nCtx + " tok) [" + $modeLabel + "]") -ForegroundColor Yellow
+    if ($cachedTokens -gt 0) {
+      Write-Host ("  KV Cache Hit  : " + $cachedTokens + " tok (aktif slot)") -ForegroundColor DarkYellow
     }
+    $evalStr = if ($liveEval -gt 0) { [math]::Round($liveEval, 2).ToString() + " tok/s (canli) | ort: " + [math]::Round($avgEval, 1) + " tok/s" } elseif ($avgEval -gt 0) { [math]::Round($avgEval, 1).ToString() + " tok/s (oturum ort.)" } else { "-" }
+    $promptStr = if ($avgPrompt -gt 0) { [math]::Round($avgPrompt, 1).ToString() + " tok/s (oturum ort.)" } else { "-" }
+    Write-Host ("  Uretim Hizi   : " + $evalStr) -ForegroundColor Green
+    Write-Host ("  Prompt Hizi   : " + $promptStr)
+    Write-Host ("  Aktif Slot    : " + $reqsProc)
   } else {
     Write-Host "  Sunucu Durumu : " -NoNewline; Write-Host "KAPALI (Model baslatilmadi)" -ForegroundColor Red
   }

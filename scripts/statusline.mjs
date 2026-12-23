@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Claude Code statusLine: shows active model, context fill bar, and live llama-server tok/s
+// Claude Code statusLine: shows active model, context fill bar, and live/avg llama-server tok/s (b13602+ compatible)
 
 async function readStdin() {
   if (process.stdin.isTTY) return '';
@@ -31,23 +31,51 @@ async function fetchWithTimeout(url, ms = 600) {
 
 async function fetchLlamaStats() {
   try {
-    const res = await fetchWithTimeout('http://127.0.0.1:8080/metrics', 600);
-    if (res.ok) {
-      const text = await res.text();
-      const getMetric = (name) => {
+    const [mRes, sRes] = await Promise.allSettled([
+      fetchWithTimeout('http://127.0.0.1:8080/metrics', 600),
+      fetchWithTimeout('http://127.0.0.1:8080/slots', 600),
+    ]);
+
+    let online = false;
+    let evalTps = null;
+    let slotTokens = null;
+    let nCtx = 131072;
+
+    if (sRes.status === 'fulfilled' && sRes.value.ok) {
+      online = true;
+      const slots = await sRes.value.json();
+      if (Array.isArray(slots)) {
+        for (const sl of slots) {
+          if (sl.n_ctx) nCtx = Number(sl.n_ctx);
+          const pt = Number(sl.n_prompt_tokens) || 0;
+          const dec = Number(sl.next_token?.[0]?.n_decoded) || 0;
+          if (pt + dec > (slotTokens || 0)) slotTokens = pt + dec;
+        }
+      }
+    }
+
+    if (mRes.status === 'fulfilled' && mRes.value.ok) {
+      online = true;
+      const text = await mRes.value.text();
+      const getM = (name) => {
         const m = text.match(new RegExp('^' + name + '(?:\\{[^}]*\\})?\\s+([0-9.eE+-]+)', 'm'));
         return m ? Number(m[1]) : null;
       };
-      return {
-        online: true,
-        evalTps: getMetric('llamacpp:predicted_tokens_seconds'),
-        kvRatio: getMetric('llamacpp:kv_cache_usage_ratio'),
-        kvTokens: getMetric('llamacpp:kv_cache_tokens'),
-      };
+      const live = getM('llamacpp:predicted_tokens_seconds');
+      const tot = getM('llamacpp:tokens_predicted_total');
+      const sec = getM('llamacpp:tokens_predicted_seconds_total');
+      if (live && live > 0) evalTps = live;
+      else if (tot && sec && sec > 0) evalTps = tot / sec;
+
+      const nMax = getM('llamacpp:n_tokens_max');
+      if (!slotTokens && nMax && nMax > 0) slotTokens = nMax;
     }
-    const h = await fetchWithTimeout('http://127.0.0.1:8080/health', 600);
-    if (h.ok) return { online: true, evalTps: null, kvRatio: null, kvTokens: null };
-    return null;
+
+    if (!online) {
+      const h = await fetchWithTimeout('http://127.0.0.1:8080/health', 600);
+      if (h.ok) online = true;
+    }
+    return online ? { online, evalTps, slotTokens, nCtx } : null;
   } catch {
     return null;
   }
@@ -62,7 +90,7 @@ async function main() {
 
   const model = input?.model?.display_name || input?.model?.id || 'Local Qwen';
   const cw = input?.context_window || {};
-  const ctxSize = Number(cw.context_window_size) || 131072;
+  const ctxSize = Number(cw.context_window_size) || stats?.nCtx || 131072;
 
   let pct = typeof cw.used_percentage === 'number' ? cw.used_percentage : null;
   let usedTokens = null;
@@ -74,9 +102,9 @@ async function main() {
       (Number(u.cache_read_input_tokens) || 0);
     if (pct === null && ctxSize > 0) pct = (usedTokens / ctxSize) * 100;
   }
-  if (pct === null && stats && stats.kvRatio !== null) {
-    pct = stats.kvRatio * 100;
-    usedTokens = stats.kvTokens;
+  if (pct === null && stats?.slotTokens && ctxSize > 0) {
+    usedTokens = stats.slotTokens;
+    pct = (usedTokens / ctxSize) * 100;
   }
 
   const parts = [model];
