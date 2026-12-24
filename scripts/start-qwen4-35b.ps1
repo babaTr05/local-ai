@@ -8,5 +8,5 @@ Start-Sleep -Milliseconds 500
     -ngl 99 -cmoe --moe-cache-fit -t 6 -fa on -ctk q8_0 -ctv q8_0 -c 131072 -b 2048 -ub 2048 --jinja `
     --chat-template-file "C:\llama-cpp\templates\qwen4-claude.jinja" `
     --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.2 `
-    --reasoning-budget 4096 `
+    --reasoning-budget 4096 --reasoning-preserve `
     --host 127.0.0.1 --port 8080 --metrics

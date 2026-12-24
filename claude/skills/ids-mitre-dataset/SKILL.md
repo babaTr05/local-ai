@@ -19,6 +19,7 @@ Build realistic, statistically faithful, MITRE ATT&CK v20.1 labeled IDS training
 1. Always inspect the user's benign input first:
    - If the input is a **`.pcap` / `.pcapng` file or PCAP directory**, call `pcap_inspect` (or `dataset_inspect`) to inspect protocols, VLANs, top hosts/ports, packet length stats, and duration—then call `pcap_to_flows` to extract a clean bidirectional NIDS flow table (`.parquet` / `.csv`) before modeling.
    - If the input is tabular/log (`.csv`, `.parquet`, `.jsonl`, `.json`), call `dataset_inspect`.
+   - **Profiling Efficiency Rule:** Combine VLAN/host mapping, `(dst_ip, dst_port)` service pairs per protocol, TCP flag distributions, packet-length quantiles, and IAT ratios into **at most 1–2 comprehensive Python profiling calls** — do NOT loop on repetitive tiny exploratory snippets before writing the generator script.
 2. **Strict Anti-Leakage Split-First Rule:**
    - Partition the real benign dataset chronologically into **`train` (70%) / `val` (15%) / `test` (15%)** **BEFORE** fitting any calibration statistics or synthesizing attack rows.
    - Calibrate ALL synthetic attack parameters (IPs, VLANs, `(dst_ip, dst_port)` service maps, packet-length bounds, `bwd_pkts` ratios, micro-burst IAT pools) **from the benign `train` split ONLY**.
@@ -41,7 +42,7 @@ Build realistic, statistically faithful, MITRE ATT&CK v20.1 labeled IDS training
 
 ### Phase 3: Wire-Level Fidelity & Hard Invariant Enforcement
 Calibrate synthetic flows to the real capture's wire-level physics:
-- **Wire-Level Realism:** Match real TCP control frame sizes (`pkt_len_min` ~`58–74 B`, e.g., `70 B` for 802.1Q), real TCP MSS (`pkt_len_max` = `1518 B` for multi-segment flows), empirical `bwd_pkts > 0` ratio (important on SPAN/VLAN mirrors!), realistic micro-burst `iat_min_ms`, and `tcp_urg_cnt = 0` if benign has zero URG packets.
+- **Wire-Level Realism (Prevents `RF AUC = 1.0` Shortcut Leakage):** Match real TCP control frame sizes (`pkt_len_min` ~`70 B` for 802.1Q, not hardcoded `58 B` if benign TCP uses `70 B`), real TCP MSS (`pkt_len_max` = `1518 B` for multi-segment flows), empirical `bwd_pkts > 0` ratio (important on SPAN/VLAN mirrors!), realistic **empirical micro-burst `iat_min_ms`** sampled from benign `train` (e.g. `~0.003 ms`, NEVER artificial `0.5 × iat_mean_ms`!), realistic benign-proportional `tcp_fin_cnt` / `tcp_psh_cnt` / `pkt_len_std`, and `tcp_urg_cnt = 0` if benign has zero URG packets.
 - **Hard Arithmetic, IAT Physics & Protocol Invariants (assert before write):**
   - `src_ip != dst_ip` (no synthetic self-loops) and `vlan_id` matches `src_ip`'s benign VLAN
   - `total_pkts == fwd_pkts + bwd_pkts` and `total_bytes == fwd_bytes + bwd_bytes`
