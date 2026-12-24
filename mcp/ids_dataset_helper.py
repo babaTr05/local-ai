@@ -469,7 +469,44 @@ def validate_dataset(path: str, label_col: str = 'label', mitre_col: str = 'mitr
     return report
 
 
-def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.97):
+def _is_rfc1918(ip: str) -> bool:
+    s = str(ip).strip()
+    if s.startswith('10.') or s.startswith('192.168.'):
+        return True
+    if s.startswith('172.'):
+        parts = s.split('.')
+        if len(parts) == 4:
+            try:
+                return 16 <= int(parts[1]) <= 31
+            except ValueError:
+                return False
+    return False
+
+
+def _load_attack_tree_nodes(tree_path: str):
+    with open(tree_path, 'r', encoding='utf-8') as f:
+        tree = json.load(f)
+    all_nodes = {}
+    leaf_nodes = {}
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            if 'node_id' in obj:
+                nid = str(obj['node_id'])
+                all_nodes[nid] = obj
+                if obj.get('mitre_technique_id'):
+                    leaf_nodes[nid] = obj
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v)
+
+    walk(tree)
+    return tree, all_nodes, leaf_nodes
+
+
+def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.97, attack_tree_path: str = ''):
     if not os.path.isfile(path):
         raise FileNotFoundError(f'File not found: {path}')
     df = load_df(path)
@@ -483,6 +520,7 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
         label_col, 'mitre_tactic_id', 'mitre_tactic_name',
         'mitre_technique_id', 'mitre_technique_name',
         'attack_category', 'campaign_id', 'difficulty_tier',
+        'attack_tree_node_id', 'attack_tree_branch',
         'is_synthetic', 'split'
     }
 
@@ -494,6 +532,9 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
         'shortcut_leakage_flags': [],
         'categorical_leakage_flags': [],
         'invariant_violations': [],
+        'domain_violations': [],
+        'per_technique_summary': {},
+        'attack_tree_audit': None,
         'constant_attack_features': [],
         'split_overlap_rows': 0,
         'split_prevalence': {},
@@ -693,9 +734,331 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                             f'Split temporal leakage in "{sp_name}": {oob}/{len(sa)} attack rows fall outside that split\'s benign window [{b_min:.1f}, {b_max:.1f}].'
                         )
 
+    # ------------------------------------------------------------------
+    # Domain, Attack-Tree, Wire-Speed & Per-Technique Semantics Audit
+    # ------------------------------------------------------------------
+    if has_both:
+        b_df = df[y == 0]
+        a_df = df[y == 1]
+
+        # 1) Physical NIC wire-speed sanity for multi-packet synthetic flows
+        if {'total_pkts', 'duration_sec', 'pkts_per_sec', 'bytes_per_sec'}.issubset(df.columns):
+            mp = a_df[a_df['total_pkts'] >= 5]
+            if len(mp) > 0:
+                bad_pps = int((mp['pkts_per_sec'].astype(float) > 200000.0).sum())
+                bad_bps = int((mp['bytes_per_sec'].astype(float) > 1.25e9).sum())
+                bad_burst = int(((mp['total_pkts'] >= 100) & (mp['duration_sec'].astype(float) < 0.005)).sum())
+                if bad_pps > 0 or bad_bps > 0 or bad_burst > 0:
+                    report['domain_violations'].append(
+                        f'Impossible NIC wire-speed on multi-packet attacks: {bad_pps} rows >200k pps, {bad_bps} rows >10 Gbps (1.25e9 B/s), {bad_burst} rows pack >=100 pkts into <5ms. Scale flood duration realistically (e.g., 0.1-15s).'
+                    )
+
+        # 2) Internal RFC1918 foothold check + disjoint split footholds
+        if 'src_ip' in df.columns:
+            ben_internal_srcs = {ip for ip in b_df['src_ip'].dropna().astype(str).unique() if _is_rfc1918(ip)}
+            if len(ben_internal_srcs) >= 5:
+                internal_origin_prefixes = ('T1046', 'T1110', 'T1021', 'T1090', 'T1071', 'T1041', 'T1048', 'T1039')
+                if 'mitre_technique_id' in a_df.columns:
+                    int_atk = a_df[a_df['mitre_technique_id'].astype(str).str.startswith(internal_origin_prefixes)]
+                else:
+                    int_atk = a_df
+                ext_fhs = sorted({ip for ip in int_atk['src_ip'].dropna().astype(str).unique() if not _is_rfc1918(ip)})
+                if ext_fhs:
+                    report['domain_violations'].append(
+                        f'External IP used as internal compromised foothold: {ext_fhs[:5]}. Use only internal RFC1918 benign src_ip hosts as footholds.'
+                    )
+                if 'split' in df.columns and len(ben_internal_srcs) >= 9:
+                    sp_l = a_df['split'].astype(str).str.lower()
+                    sp_sets = {
+                        sp_n: set(a_df.loc[sp_l == sp_n, 'src_ip'].dropna().astype(str).unique())
+                        for sp_n in ('train', 'val', 'test') if (sp_l == sp_n).any()
+                    }
+                    overlaps = []
+                    sp_names = sorted(sp_sets.keys())
+                    for i in range(len(sp_names)):
+                        for j in range(i + 1, len(sp_names)):
+                            ov = sp_sets[sp_names[i]] & sp_sets[sp_names[j]]
+                            if ov:
+                                overlaps.append(f'{sp_names[i]}&{sp_names[j]}={sorted(ov)[:3]}')
+                    if overlaps:
+                        report['domain_violations'].append(
+                            f'Foothold src_ip overlap across splits: {", ".join(overlaps)}. Assign disjoint internal footholds per split.'
+                        )
+
+        # 3) Attack Tree 1:1 coverage, metadata parity, hierarchy & kill-chain stage ordering
+        resolved_tree = attack_tree_path.strip() if attack_tree_path else ''
+        if not resolved_tree:
+            cand_tree = os.path.join(os.path.dirname(os.path.abspath(path)), 'attack_tree.json')
+            if os.path.isfile(cand_tree):
+                resolved_tree = cand_tree
+        if resolved_tree and os.path.isfile(resolved_tree):
+            try:
+                _, all_nodes, leaf_nodes = _load_attack_tree_nodes(resolved_tree)
+                tree_rep = {
+                    'file': resolved_tree,
+                    'leaf_nodes_defined': len(leaf_nodes),
+                    'leaf_nodes_present': 0,
+                    'orphan_nodes': [],
+                    'split_coverage_gaps': [],
+                    'metadata_mismatches': [],
+                    'non_root_parent_ratio': None,
+                }
+                if 'attack_tree_node_id' not in df.columns:
+                    report['domain_violations'].append('attack_tree.json present but dataset lacks "attack_tree_node_id" column.')
+                else:
+                    used_ids = set(a_df['attack_tree_node_id'].dropna().astype(str).unique())
+                    tree_rep['leaf_nodes_present'] = len(used_ids & set(leaf_nodes.keys()))
+                    orphans = sorted(set(leaf_nodes.keys()) - used_ids)
+                    unknowns = sorted(used_ids - set(leaf_nodes.keys()))
+                    tree_rep['orphan_nodes'] = orphans
+                    if orphans:
+                        report['domain_violations'].append(
+                            f'Attack Tree orphan nodes (0 rows generated): {orphans}. Ensure every leaf node targets a train-observed service pair and emits rows.'
+                        )
+                    if unknowns:
+                        report['domain_violations'].append(
+                            f'Dataset contains attack_tree_node_id not in attack_tree.json: {unknowns}.'
+                        )
+                    # Check split coverage per leaf node (if enough attack rows)
+                    if 'split' in df.columns and len(a_df) >= 60:
+                        req_splits = [s for s in ('train', 'val', 'test') if (a_df['split'].astype(str).str.lower() == s).any()]
+                        for nid in sorted(leaf_nodes.keys()):
+                            sub_n = a_df[a_df['attack_tree_node_id'].astype(str) == nid]
+                            present_sp = set(sub_n['split'].astype(str).str.lower().unique())
+                            miss_sp = [s for s in req_splits if s not in present_sp]
+                            if miss_sp:
+                                tree_rep['split_coverage_gaps'].append(f'{nid}:missing_{",".join(miss_sp)}')
+                        if tree_rep['split_coverage_gaps']:
+                            report['domain_violations'].append(
+                                f'Attack Tree split coverage gaps (use per-node deterministic counts, not zero-prone multinomial): {tree_rep["split_coverage_gaps"][:6]}.'
+                            )
+                    # Check metadata parity (technique, tactic, protocol)
+                    for nid, node in leaf_nodes.items():
+                        sub_n = a_df[a_df['attack_tree_node_id'].astype(str) == nid]
+                        if len(sub_n) == 0:
+                            continue
+                        for col_k, node_k in [('mitre_technique_id', 'mitre_technique_id'), ('mitre_tactic_id', 'mitre_tactic_id'), ('protocol', 'protocol')]:
+                            if col_k in sub_n.columns and node.get(node_k):
+                                obs = set(sub_n[col_k].astype(str).str.upper().unique())
+                                raw_exp = node[node_k]
+                                if col_k == 'protocol':
+                                    if isinstance(raw_exp, list):
+                                        exp_set = {str(x).strip().upper() for x in raw_exp if str(x).strip()}
+                                    else:
+                                        exp_set = {x.strip().upper() for x in str(raw_exp).replace('/', '+').replace(',', '+').split('+') if x.strip()}
+                                    if not obs.issubset(exp_set):
+                                        tree_rep['metadata_mismatches'].append(f'{nid}.{col_k}:obs={sorted(obs)} not in exp={sorted(exp_set)}')
+                                else:
+                                    exp = str(raw_exp).upper()
+                                    if obs != {exp}:
+                                        tree_rep['metadata_mismatches'].append(f'{nid}.{col_k}:obs={sorted(obs)}!=exp={exp}')
+                    if tree_rep['metadata_mismatches']:
+                        report['domain_violations'].append(
+                            f'Attack Tree metadata mismatch: {tree_rep["metadata_mismatches"][:6]}.'
+                        )
+                    # Check hierarchical structure (not all post-stage-1 nodes flat under ROOT)
+                    stages_present = sorted({int(n.get('stage_order', 0)) for n in leaf_nodes.values() if n.get('stage_order') is not None})
+                    if len(leaf_nodes) >= 4 and len(stages_present) >= 3:
+                        root_ids = {'ROOT', 'N0', 'root', 'n0', ''}
+                        post_s1 = [n for n in leaf_nodes.values() if int(n.get('stage_order', 0)) > stages_present[0]]
+                        if post_s1:
+                            non_root = sum(1 for n in post_s1 if str(n.get('parent_id', '')) not in root_ids)
+                            ratio = non_root / len(post_s1)
+                            tree_rep['non_root_parent_ratio'] = round(ratio, 3)
+                            if ratio < 0.5:
+                                report['domain_violations'].append(
+                                    f'Flat Attack Tree: only {non_root}/{len(post_s1)} post-stage-1 nodes link to causal parent nodes (most point directly to ROOT). Build a real hierarchical kill-chain DAG via parent_id.'
+                                )
+                    # Chronological stage ordering per train campaign
+                    if {'split', 'campaign_id', 'flow_start_ts'}.issubset(df.columns) and len(stages_present) >= 2:
+                        node_stage = {nid: int(n.get('stage_order', 0)) for nid, n in leaf_nodes.items() if n.get('stage_order') is not None}
+                        tr_atk = a_df[a_df['split'].astype(str).str.lower() == 'train'].copy()
+                        tr_atk['_stg'] = tr_atk['attack_tree_node_id'].astype(str).map(node_stage)
+                        tr_atk = tr_atk[tr_atk['_stg'].notna()]
+                        order_bad = 0
+                        for _, cg in tr_atk.groupby('campaign_id'):
+                            med_by_stg = cg.groupby('_stg')['flow_start_ts'].median().sort_index()
+                            if len(med_by_stg) >= 2:
+                                vals = med_by_stg.to_numpy()
+                                if np.any(np.diff(vals) < -1.0):
+                                    order_bad += 1
+                        if order_bad > 0:
+                            report['domain_violations'].append(
+                                f'Kill-chain temporal inversion in {order_bad} train campaign(s): later Attack Tree stage_order has earlier median flow_start_ts.'
+                            )
+                report['attack_tree_audit'] = tree_rep
+            except Exception as e:
+                report['domain_violations'].append(f'Failed to parse attack_tree.json ({resolved_tree}): {e}')
+
+        # 4) Per-technique NIDS behavioral & protocol semantics audit
+        if 'mitre_technique_id' in a_df.columns:
+            tech_groups = {str(tid).upper(): grp for tid, grp in a_df.groupby(a_df['mitre_technique_id'].astype(str).str.upper())}
+            ben_train = b_df[b_df['split'].astype(str).str.lower() == 'train'] if 'split' in b_df.columns else b_df
+            ben_proxy_ports = set()
+            if 'dst_port' in ben_train.columns:
+                pc = ben_train['dst_port'].value_counts()
+                for pp in (3128, 8080, 8888, 1080):
+                    if int(pc.get(pp, 0)) >= 3:
+                        ben_proxy_ports.add(pp)
+
+            for tid, g in sorted(tech_groups.items()):
+                med_pkts = float(g['total_pkts'].median()) if 'total_pkts' in g.columns else 0.0
+                med_dur = float(g['duration_sec'].median()) if 'duration_sec' in g.columns else 0.0
+                med_fbytes = float(g['fwd_bytes'].median()) if 'fwd_bytes' in g.columns else 0.0
+                med_pps = float(g['pkts_per_sec'].median()) if 'pkts_per_sec' in g.columns else 0.0
+                protos = sorted(g['protocol'].astype(str).unique().tolist()) if 'protocol' in g.columns else []
+                n_targets = int(g[['dst_ip', 'dst_port']].drop_duplicates().shape[0]) if {'dst_ip', 'dst_port'}.issubset(g.columns) else 0
+                t_info = {
+                    'rows': int(len(g)),
+                    'protocols': protos,
+                    'unique_targets': n_targets,
+                    'med_pkts': round(med_pkts, 1),
+                    'med_dur_sec': round(med_dur, 4),
+                    'med_fwd_bytes': round(med_fbytes, 1),
+                    'med_pps': round(med_pps, 1),
+                }
+
+                # T1046 Network Service Discovery: short probes across >=2 targets
+                if tid == 'T1046':
+                    if n_targets < 2:
+                        report['domain_violations'].append('T1046 Discovery targets <2 distinct (dst_ip, dst_port) endpoints; port/service discovery should probe multiple services.')
+                    if med_pkts > 16.0:
+                        report['domain_violations'].append(f'T1046 Discovery median total_pkts={med_pkts:.1f} (>16) — port scans must be short probes (1-10 pkts), not bulk data sessions.')
+                    if med_dur > 2.0:
+                        report['domain_violations'].append(f'T1046 Discovery median duration_sec={med_dur:.3f}s (>2.0s) — port scan probes should be brief (<1s).')
+
+                # T1021.002 SMB Lateral Movement: TCP:445 substantive session
+                elif tid == 'T1021.002':
+                    ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
+                    if ports != {445} or protos != ['TCP']:
+                        report['domain_violations'].append(f'T1021.002 SMB must use TCP port 445 only (observed protos={protos}, ports={sorted(ports)}).')
+                    if med_pkts < 8.0:
+                        report['domain_violations'].append(f'T1021.002 SMB median total_pkts={med_pkts:.1f} (<8) — SMB admin share traversal requires multi-packet sessions.')
+                    if 'T1046' in tech_groups and 'total_bytes' in g.columns:
+                        if float(g['total_bytes'].median()) <= float(tech_groups['T1046']['total_bytes'].median()):
+                            report['domain_violations'].append('T1021.002 SMB median total_bytes must exceed T1046 Discovery probe bytes.')
+
+                # T1110.* Credential Access: must target real auth/app services (not DNS/NTP)
+                elif tid.startswith('T1110'):
+                    ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
+                    if ports and ports.issubset({53, 123, 5353, 0}):
+                        report['domain_violations'].append(f'{tid} Credential Access targets non-auth ports {sorted(ports)}; target real auth/app services (e.g. 445, 389, 88, 443, 8443, 5432, 22, 3389).')
+
+                # T1021.001 RDP / T1021.004 SSH
+                elif tid == 'T1021.001':
+                    ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
+                    if ports != {3389}:
+                        report['domain_violations'].append(f'T1021.001 RDP must target port 3389 (observed {sorted(ports)}).')
+                elif tid == 'T1021.004':
+                    ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
+                    if ports != {22}:
+                        report['domain_violations'].append(f'T1021.004 SSH must target port 22 (observed {sorted(ports)}).')
+
+                # T1090 / T1090.001 Internal Proxy: use real proxy port when observed in benign
+                elif tid.startswith('T1090'):
+                    ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
+                    if ben_proxy_ports and not (ports & ben_proxy_ports):
+                        report['domain_violations'].append(
+                            f'{tid} Internal Proxy targets ports {sorted(ports)}, ignoring real benign proxy port(s) {sorted(ben_proxy_ports)}.'
+                        )
+
+                # T1071.001 Web C2 & T1071.004 DNS C2: protocol/port + periodic beaconing CV
+                elif tid in ('T1071.001', 'T1071.004'):
+                    ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
+                    if tid == 'T1071.001' and not ports.issubset({80, 443, 8080, 8443, 3128}):
+                        report['domain_violations'].append(f'T1071.001 Web Protocols C2 targets non-web ports {sorted(ports)}.')
+                    if tid == 'T1071.001' and 'dst_ip' in ben_train.columns and 'dst_port' in ben_train.columns:
+                        ext_web = ben_train[(ben_train['dst_port'].isin([80, 443])) & (~ben_train['dst_ip'].astype(str).apply(_is_rfc1918))]
+                        if len(ext_web) >= 5:
+                            c2_ips = set(g['dst_ip'].dropna().astype(str).unique())
+                            if c2_ips and all(_is_rfc1918(ip) for ip in c2_ips):
+                                report['domain_violations'].append(
+                                    f'T1071.001 Web Protocols C2 targets only internal RFC1918 host(s) {sorted(c2_ips)} even though benign train has external HTTPS/HTTP destinations; outbound Web C2 should target a benign-observed external web endpoint.'
+                                )
+                    if tid == 'T1071.004' and ports != {53}:
+                        report['domain_violations'].append(f'T1071.004 DNS C2 must target port 53 (observed {sorted(ports)}).')
+                    # Periodic beacon CV per (split, campaign_id)
+                    if 'flow_start_ts' in g.columns:
+                        grp_keys = [c for c in ('split', 'campaign_id') if c in g.columns]
+                        cvs = []
+                        if grp_keys:
+                            for _, bg in g.groupby(grp_keys):
+                                if len(bg) >= 4:
+                                    ts_s = np.sort(bg['flow_start_ts'].to_numpy(dtype=float))
+                                    diffs = np.diff(ts_s)
+                                    m_d = float(np.mean(diffs))
+                                    if m_d > 1e-6:
+                                        cvs.append(float(np.std(diffs) / m_d))
+                        if cvs:
+                            med_cv = float(np.median(cvs))
+                            t_info['beacon_interval_cv'] = round(med_cv, 3)
+                            if med_cv > 0.35:
+                                report['domain_violations'].append(
+                                    f'{tid} C2 beacon inter-arrival CV={med_cv:.3f} (>0.35) — timestamps look uniform/random instead of periodic +-15% jitter beacons (target CV 0.05-0.25 per campaign).'
+                                )
+                    if tid == 'T1071.004' and 'difficulty_tier' in g.columns and 'total_bytes' in g.columns:
+                        ben_dns = ben_train[ben_train['dst_port'] == 53] if 'dst_port' in ben_train.columns else pd.DataFrame()
+                        noisy_dns = g[g['difficulty_tier'].astype(str).str.lower() == 'noisy']
+                        if len(ben_dns) >= 5 and len(noisy_dns) >= 3:
+                            if float(noisy_dns['total_bytes'].median()) <= float(ben_dns['total_bytes'].median()) * 1.25:
+                                report['domain_violations'].append(
+                                    f'T1071.004 noisy DNS C2 median total_bytes ({float(noisy_dns["total_bytes"].median()):.0f}B) barely exceeds benign DNS ({float(ben_dns["total_bytes"].median()):.0f}B); DNS C2 tunneling should elevate query/TXT payload size or packet count.'
+                                )
+
+                # T1041 Exfiltration Over C2 Channel: same endpoint as C2 + higher outbound volume
+                elif tid == 'T1041':
+                    c2_src = tech_groups.get('T1071.001')
+                    if c2_src is None:
+                        c2_src = tech_groups.get('T1071.004')
+                    if c2_src is not None and {'dst_ip', 'dst_port'}.issubset(g.columns):
+                        c2_ep = set(zip(c2_src['dst_ip'].astype(str), c2_src['dst_port'].astype(int)))
+                        exf_ep = set(zip(g['dst_ip'].astype(str), g['dst_port'].astype(int)))
+                        if not exf_ep.issubset(c2_ep):
+                            report['domain_violations'].append(
+                                f'T1041 Exfiltration Over C2 endpoints {sorted(exf_ep)} do not match established C2 endpoints {sorted(c2_ep)}.'
+                            )
+                        c2_med_fb = float(c2_src['fwd_bytes'].median())
+                        if med_fbytes < c2_med_fb * 1.5:
+                            report['domain_violations'].append(
+                                f'T1041 Exfiltration median fwd_bytes ({med_fbytes:.0f}B) must be >=1.5x C2 beacon median fwd_bytes ({c2_med_fb:.0f}B).'
+                            )
+
+                # T1048.* Exfiltration Over Alternative Protocol: distinct from T1041 + outbound bulk
+                elif tid.startswith('T1048'):
+                    if 'T1041' in tech_groups and {'dst_ip', 'dst_port'}.issubset(g.columns):
+                        ep_1041 = set(zip(tech_groups['T1041']['dst_ip'].astype(str), tech_groups['T1041']['dst_port'].astype(int)))
+                        ep_1048 = set(zip(g['dst_ip'].astype(str), g['dst_port'].astype(int)))
+                        if ep_1048 & ep_1041:
+                            report['domain_violations'].append(
+                                f'{tid} Exfil Over Alternative Protocol shares endpoint {sorted(ep_1048 & ep_1041)} with T1041 C2 Exfiltration.'
+                            )
+
+                # T1498.* Direct Network Flood: sustained high-volume within physical NIC rate
+                elif tid.startswith('T1498'):
+                    if 'difficulty_tier' in g.columns:
+                        nf = g[g['difficulty_tier'].astype(str).str.lower() == 'noisy']
+                    else:
+                        nf = g
+                    if len(nf) >= 3:
+                        nf_pkts = float(nf['total_pkts'].median())
+                        nf_dur = float(nf['duration_sec'].median())
+                        nf_pps = float(nf['pkts_per_sec'].median())
+                        t_info['noisy_med_pkts'] = round(nf_pkts, 1)
+                        t_info['noisy_med_dur_sec'] = round(nf_dur, 4)
+                        t_info['noisy_med_pps'] = round(nf_pps, 1)
+                        if nf_pkts < 100.0:
+                            report['domain_violations'].append(f'{tid} noisy flood median total_pkts={nf_pkts:.1f} (<100); Direct Network Flood requires high packet volume.')
+                        if nf_dur < 0.05:
+                            report['domain_violations'].append(f'{tid} noisy flood median duration_sec={nf_dur:.4f}s (<0.05s); sustained floods should span >=0.05s.')
+                        if nf_pps < 50.0:
+                            report['domain_violations'].append(f'{tid} noisy flood median pkts_per_sec={nf_pps:.1f} (<50 pps); flood rate too low.')
+
+                report['per_technique_summary'][tid] = t_info
+
     # Behavioral-only RandomForest shortcut audit (excludes IPs, ports, VLANs, timestamps)
     if has_both and len(df) >= 50:
         from sklearn.ensemble import RandomForestClassifier
+        from sklearn.metrics import f1_score
         from sklearn.model_selection import train_test_split
         id_like = {'flow_start_ts', 'flow_end_ts', 'src_ip', 'dst_ip', 'src_port', 'dst_port', 'vlan_id', 'protocol', 'timestamp'}
         beh_cols = [
@@ -710,11 +1073,15 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                 te_m = df['split'].astype(str).str.lower() == 'test'
                 X_tr, y_tr, X_te, y_te = X[tr_m], y[tr_m], X[te_m], y[te_m]
             else:
-                X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.3, stratify=y, random_state=42)
+                tr_idx, te_idx = train_test_split(df.index, test_size=0.3, stratify=y, random_state=42)
+                tr_m = df.index.isin(tr_idx)
+                te_m = df.index.isin(te_idx)
+                X_tr, y_tr, X_te, y_te = X[tr_m], y[tr_m], X[te_m], y[te_m]
             if y_tr.nunique() == 2 and y_te.nunique() == 2:
                 clf = RandomForestClassifier(n_estimators=60, max_depth=8, random_state=42)
                 clf.fit(X_tr, y_tr)
-                rf_auc = float(roc_auc_score(y_te, clf.predict_proba(X_te)[:, 1]))
+                probs_te = clf.predict_proba(X_te)[:, 1]
+                rf_auc = float(roc_auc_score(y_te, probs_te))
                 top_imp = sorted(zip(clf.feature_importances_, beh_cols), reverse=True)[:5]
                 rf_info = {
                     'test_roc_auc': round(rf_auc, 4),
@@ -722,6 +1089,20 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                     'suspiciously_perfect': rf_auc >= 0.995,
                     'under_separable': rf_auc < 0.65,
                 }
+                if 'difficulty_tier' in df.columns:
+                    te_tiers = df.loc[te_m, 'difficulty_tier'].astype(str).str.lower().to_numpy()
+                    y_te_np = y_te.to_numpy()
+                    for tname in ('noisy', 'stealth'):
+                        m_t = (y_te_np == 0) | (te_tiers == tname)
+                        if (y_te_np[m_t] == 1).sum() >= 3 and (y_te_np[m_t] == 0).sum() >= 5:
+                            rf_info[f'{tname}_vs_benign_auc'] = round(float(roc_auc_score(y_te_np[m_t], probs_te[m_t])), 4)
+                if 'mitre_technique_id' in df.columns:
+                    mc_y = df['mitre_technique_id'].astype(str).where(y == 1, 'BENIGN')
+                    if mc_y[tr_m].nunique() >= 3 and mc_y[te_m].nunique() >= 3:
+                        mc_clf = RandomForestClassifier(n_estimators=80, max_depth=10, random_state=42)
+                        mc_clf.fit(X_tr, mc_y[tr_m])
+                        mc_pred = mc_clf.predict(X_te)
+                        rf_info['multiclass_technique_macro_f1'] = round(float(f1_score(mc_y[te_m], mc_pred, average='macro', zero_division=0)), 4)
                 report['behavioral_rf_audit'] = rf_info
                 if rf_auc >= 0.995:
                     report['shortcut_leakage_flags'].append({
@@ -733,6 +1114,12 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                     report['invariant_violations'].append(
                         f'Indistinguishable attacks (under_separable): Behavioral-only RandomForest Test ROC-AUC={rf_auc:.4f} (< 0.65). Do not copy benign rows verbatim; target realistic behavioral signal in 0.80-0.98.'
                     )
+                if rf_info.get('stealth_vs_benign_auc', 0.0) >= 0.995:
+                    report['shortcut_leakage_flags'].append({
+                        'column': 'behavioral_rf_stealth',
+                        'single_feature_roc_auc': rf_info['stealth_vs_benign_auc'],
+                        'note': 'Stealth-only vs benign RF Test ROC-AUC >= 0.995; stealth flows are not actually overlapping benign distributions.'
+                    })
 
     report['shortcut_leakage_flags'].sort(key=lambda x: x['single_feature_roc_auc'], reverse=True)
     report['status'] = (
@@ -740,6 +1127,7 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
         if not report['shortcut_leakage_flags']
         and not report['categorical_leakage_flags']
         and not report['invariant_violations']
+        and not report['domain_violations']
         else 'REVIEW_REQUIRED'
     )
     return report
@@ -771,6 +1159,7 @@ def main():
             payload['file_path'],
             payload.get('label_col', 'label'),
             float(payload.get('auc_threshold', 0.97)),
+            str(payload.get('attack_tree_path', '')),
         )
     else:
         raise ValueError(f'Unknown action: {action}')

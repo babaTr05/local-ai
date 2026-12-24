@@ -125,13 +125,14 @@ const TOOLS = [
   {
     name: 'dataset_audit_leakage',
     description:
-      'Audit a labeled IDS dataset for synthetic shortcut-learning leakage and flow/telemetry invariant violations: flags single features with ROC-AUC >= threshold (default 0.97), categorical IP/port/VLAN leakage, non-discovery (dst_ip, dst_port) unseen service-pair leakage, self-traffic (src_ip==dst_ip), VLAN-to-host mismatch, IAT-duration physics violations (iat_mean_ms vs duration/(pkts-1) and iat_max_ms > duration), split-prevalence inversion, split temporal window leakage, behavioral-only RandomForest Test ROC-AUC outside realistic band (>= 0.995 shortcut OR < 0.65 indistinguishable verbatim copies), constant attack-only feature artifacts, negative durations/counts, min>max errors, and train/test row overlap.',
+      'Audit a labeled IDS dataset for synthetic shortcut-learning leakage, flow/telemetry invariants, Attack Tree 1:1 coverage & hierarchy, physical NIC wire speed, internal RFC1918 footholds, and per-technique MITRE network semantics (T1046 probe size, periodic C2 beacon CV, T1041 C2 endpoint & volume, T1090 real proxy port, T1021 SMB/RDP/SSH fidelity, T1498 realistic flood rate, and binary + multi-class behavioral RF metrics).',
     inputSchema: {
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Absolute path to the labeled dataset to audit.' },
         label_col: { type: 'string', description: 'Label column name (default "label").' },
         auc_threshold: { type: 'number', description: 'Single-feature ROC-AUC flag threshold (default 0.97).' },
+        attack_tree_path: { type: 'string', description: 'Optional path to attack_tree.json (auto-detected if sibling file exists).' },
       },
       required: ['file_path'],
     },
@@ -279,6 +280,7 @@ async function handleMessage(msg) {
           file_path: args.file_path,
           label_col: args.label_col || 'label',
           auc_threshold: args.auc_threshold ?? 0.97,
+          attack_tree_path: args.attack_tree_path || '',
         });
       } else {
         throw new Error(`Unknown tool: ${name}`);
