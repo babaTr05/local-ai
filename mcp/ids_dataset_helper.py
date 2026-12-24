@@ -378,6 +378,13 @@ def validate_dataset(path: str, label_col: str = 'label', mitre_col: str = 'mitr
         'warnings': [],
     }
 
+    if report['null_cells_total'] > 0:
+        null_cols = {str(c): int(v) for c, v in df.isna().sum().items() if v > 0}
+        report['null_columns'] = null_cols
+        report['errors'].append(
+            f'Found {report["null_cells_total"]} null cells across columns {null_cols}. Fill benign metadata with "NONE"/"benign"/False (0 NaNs).'
+        )
+
     for col in df.columns:
         s = df[col]
         if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
@@ -432,6 +439,31 @@ def validate_dataset(path: str, label_col: str = 'label', mitre_col: str = 'mitr
             }
             if missing:
                 report['errors'].append(f'Missing benign feature columns: {missing}')
+            elif label_col in df.columns:
+                ben_mask = df[label_col].astype(str).str.strip().str.lower().isin(['benign', '0', 'normal', 'false'])
+                ben_df = df[ben_mask]
+                if len(ben_df) != len(ref_df):
+                    report['errors'].append(
+                        f'Benign row count mismatch vs reference: generated has {len(ben_df)}, reference has {len(ref_df)}.'
+                    )
+                else:
+                    cmp_cols = [c for c in ref_df.columns if c != label_col]
+                    sort_keys = [c for c in ['flow_start_ts', 'src_ip', 'dst_ip', 'src_port', 'dst_port'] if c in cmp_cols]
+                    b_s = ben_df[cmp_cols].sort_values(sort_keys).reset_index(drop=True) if sort_keys else ben_df[cmp_cols].reset_index(drop=True)
+                    r_s = ref_df[cmp_cols].sort_values(sort_keys).reset_index(drop=True) if sort_keys else ref_df[cmp_cols].reset_index(drop=True)
+                    mod_cols = []
+                    for c in cmp_cols:
+                        if pd.api.types.is_numeric_dtype(r_s[c]) and not pd.api.types.is_bool_dtype(r_s[c]):
+                            if not np.allclose(b_s[c].to_numpy(dtype=float), r_s[c].to_numpy(dtype=float), rtol=1e-4, atol=1e-4, equal_nan=True):
+                                mod_cols.append(c)
+                        else:
+                            if not (b_s[c].astype(str).to_numpy() == r_s[c].astype(str).to_numpy()).all():
+                                mod_cols.append(c)
+                    report['benign_rows_preserved'] = (len(mod_cols) == 0)
+                    if mod_cols:
+                        report['errors'].append(
+                            f'Benign baseline rows were modified in columns {mod_cols[:8]}; never alter original benign features.'
+                        )
 
     report['status'] = 'PASS' if not report['errors'] else 'FAIL'
     return report
@@ -647,6 +679,19 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                 'test_attack_rate': te_p,
                 'note': 'Test split has much higher attack prevalence than train; check generator split counts.'
             })
+        # Split temporal containment: attacks in split S must lie inside S's benign [min_ts, max_ts]
+        if has_both and 'flow_start_ts' in df.columns:
+            sp_lower = df['split'].astype(str).str.lower()
+            for sp_name in sorted(sp_lower.unique()):
+                sb = df[(sp_lower == sp_name) & (y == 0)]['flow_start_ts'].dropna()
+                sa = df[(sp_lower == sp_name) & (y == 1)]['flow_start_ts'].dropna()
+                if len(sb) > 0 and len(sa) > 0:
+                    b_min, b_max = float(sb.min()), float(sb.max())
+                    oob = int(((sa < b_min - 1.0) | (sa > b_max + 1.0)).sum())
+                    if oob > 0:
+                        report['invariant_violations'].append(
+                            f'Split temporal leakage in "{sp_name}": {oob}/{len(sa)} attack rows fall outside that split\'s benign window [{b_min:.1f}, {b_max:.1f}].'
+                        )
 
     # Behavioral-only RandomForest shortcut audit (excludes IPs, ports, VLANs, timestamps)
     if has_both and len(df) >= 50:
@@ -675,6 +720,7 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                     'test_roc_auc': round(rf_auc, 4),
                     'top_features': [{ 'feature': c, 'importance': round(float(v), 4) } for v, c in top_imp],
                     'suspiciously_perfect': rf_auc >= 0.995,
+                    'under_separable': rf_auc < 0.65,
                 }
                 report['behavioral_rf_audit'] = rf_info
                 if rf_auc >= 0.995:
@@ -683,6 +729,10 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                         'single_feature_roc_auc': round(rf_auc, 4),
                         'note': 'Behavioral-only RandomForest achieved >=0.995 Test ROC-AUC; stealth variants likely need closer overlap with benign feature distributions.'
                     })
+                elif rf_auc < 0.65:
+                    report['invariant_violations'].append(
+                        f'Indistinguishable attacks (under_separable): Behavioral-only RandomForest Test ROC-AUC={rf_auc:.4f} (< 0.65). Do not copy benign rows verbatim; target realistic behavioral signal in 0.80-0.98.'
+                    )
 
     report['shortcut_leakage_flags'].sort(key=lambda x: x['single_feature_roc_auc'], reverse=True)
     report['status'] = (

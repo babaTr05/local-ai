@@ -125,7 +125,7 @@ const TOOLS = [
   {
     name: 'dataset_audit_leakage',
     description:
-      'Audit a labeled IDS dataset for synthetic shortcut-learning leakage and flow/telemetry invariant violations: flags single features with ROC-AUC >= threshold (default 0.97), categorical IP/port/VLAN leakage, non-discovery (dst_ip, dst_port) unseen service-pair leakage, self-traffic (src_ip==dst_ip), VLAN-to-host mismatch, IAT-duration physics violations (iat_mean_ms vs duration/(pkts-1) and iat_max_ms > duration), split-prevalence inversion, behavioral-only RandomForest Test ROC-AUC >= 0.995, constant attack-only feature artifacts, negative durations/counts, min>max errors, and train/test row overlap.',
+      'Audit a labeled IDS dataset for synthetic shortcut-learning leakage and flow/telemetry invariant violations: flags single features with ROC-AUC >= threshold (default 0.97), categorical IP/port/VLAN leakage, non-discovery (dst_ip, dst_port) unseen service-pair leakage, self-traffic (src_ip==dst_ip), VLAN-to-host mismatch, IAT-duration physics violations (iat_mean_ms vs duration/(pkts-1) and iat_max_ms > duration), split-prevalence inversion, split temporal window leakage, behavioral-only RandomForest Test ROC-AUC outside realistic band (>= 0.995 shortcut OR < 0.65 indistinguishable verbatim copies), constant attack-only feature artifacts, negative durations/counts, min>max errors, and train/test row overlap.',
     inputSchema: {
       type: 'object',
       properties: {
