@@ -18,11 +18,16 @@ Windows 11 + NVIDIA CUDA (RTX 5070 12 GB VRAM / Blackwell `sm_120` referansıyla
   - `qwen4-claude.jinja`, `qwen35-claude.jinja` — Claude Desktop'ın `ToolSearch` (`tool_reference` içerik bloğu) ve `reasoning_effort` (`medium`) çağrılarında `HTTP 500` hatasını engelleyen yamalı Jinja şablonları.
 - **`mcp/`**:
   - `local-web-mcp.mjs` — Sıfır bağımlılıklı yerel MCP (`web_search`, `web_fetch`, `llama_status`).
-  - `mitre-ids-mcp.mjs` + `ids_dataset_helper.py` — Resmi yerel MITRE ATT&CK STIX 2.1 bilgi tabanı (`mitre_list_tactics`, `mitre_search_techniques`, `mitre_get_technique`) + IDS veriseti inceleme (`dataset_inspect`), şema/etiket doğrulama (`dataset_validate_labels`) ve `scikit-learn` tabanlı shortcut/leakage + flow invariant denetçisi (`dataset_audit_leakage`).
+  - `mitre-ids-mcp.mjs` + `ids_dataset_helper.py` — Resmi yerel MITRE ATT&CK v20.1 STIX 2.1 bilgi tabanı (`mitre_list_tactics`, `mitre_search_techniques`, `mitre_get_technique`), ham PCAP→akış çıkarıcı (`pcap_inspect`, `pcap_to_flows`), IDS veriseti inceleme (`dataset_inspect`), şema/etiket doğrulama (`dataset_validate_labels`) ve 3 katmanlı shortcut/leakage, Attack Tree 1:1 kapsama, teknik-bazlı NIDS semantiği ve `noisy`/`stealth` ayrışma denetçisi (`dataset_audit_leakage`).
 - **`claude/`**:
   - `CLAUDE.md`, `settings.json`
-  - `skills/`: `ids-mitre-dataset` (5 aşamalı, CICIDS2017/UNSW-NB15 sızıntı tuzaklarından arındırılmış araştırma seviyesi IDS veriseti mühendisliği), `code-review`, `debug-fix`, `skill-creator`.
+  - `skills/`:
+    - `ids-mitre-dataset/` (`SKILL.md` + `references/expert_reasoning_playbook.md` + `references/gold_generator_patterns.py`) — 5 aşamalı, 3 protokollü (`TCP/UDP/ICMP`) kurumsal servis→MITRE keşif matrisi, hiyerarşik Attack Tree, `~%10–12` saldırı oranı bütçesi, gerçek `noisy`/`stealth` ayrımı ve tel-seviyesi fizik kuralları.
+    - `code-review`, `debug-fix`, `skill-creator`.
   - `commands/`: `/ids-etiketle`, `/durum`, `/review`, `/ozet`.
+- **`training/`**:
+  - `mitre_ids_reasoning_sft.jsonl` — 3 doğrulanmış kurumsal topolojiden (`family-01`, `family-02`, `family-05`) ve hata ayıklama `<think>...</think>` akıl yürütme zincirlerinden derlenen Unsloth/TRL/Axolotl uyumlu ChatML SFT korpusu.
+  - `export_sft_corpus.py` + `README.md` — Bağlam-içi öğretim (In-Context Teaching) ve isteğe bağlı 4-bit QLoRA eğitimi rehberi/üreteci.
 
 ---
 
@@ -84,5 +89,19 @@ cd local-ai
 
 ## Kullanım Örnekleri (Claude Desktop Code Sekmesi)
 - `/durum` — Aktif model, 128K context/KV cache doluluğu, canlı `tok/s` ve GPU VRAM durumu.
-- `/ids-etiketle C:\yol\benign_verisetin.csv` — Benign IDS verisetini inceleyip resmi MITRE ATT&CK teknikleriyle sızıntısız etiketli eğitim veriseti üretme ve `dataset_audit_leakage` ile denetleme.
+- `/ids-etiketle C:\yol\benign_verisetin.parquet` *(veya `.pcap` klasörü)* — Benign IDS verisetini inceleyip resmi MITRE ATT&CK v20.1 teknikleriyle hiyerarşik Attack Tree ve sızıntısız etiketli eğitim veriseti üretme, ardından `dataset_validate_labels` + `dataset_audit_leakage` ile çift `PASS` doğrulama.
 - `/review` / `/ozet` — Hızlı kod inceleme ve özetleme.
+
+---
+
+## Doğrulanmış MITRE ATT&CK NIDS Benchmark Özeti (`Qwen4-35B-A3B`)
+
+Kurumsal `family-02` (9.454 benign akış, 6 VLAN, AD + VoIP + DB + Web/DNS + ICMP) üzerinde **Bağlam-İçi Uzman Kılavuz Öğretimi** öncesi vs sonrası karşılaştırma:
+
+| Metrik | Qwen4-35B (Önce) | **Qwen4-35B (Kılavuz Sonrası)** |
+| :--- | :---: | :---: |
+| **Sertleştirilmiş Audit / Validate** | `REVIEW_REQUIRED` (2 bulgu) | **`PASS` / `PASS` (0 ihlal)** |
+| **Protokol & MITRE Tekniği** | `TCP, UDP` · 9 teknik | **`ICMP, TCP, UDP` · 11 teknik** |
+| **Saldırı Oranı (`tr / va / te`)** | %3.78 / %3.73 / %3.07 | **%11.50 / %9.74 / %8.27** |
+| **Noisy vs Stealth Ayrımı (LogReg / RF)** | `0.902 / 0.898` · `0.987 / 0.990` *(ters)* | **`0.900 / 0.843` · `0.994 / 0.976`** |
+| **Zero-Shot Çapraz Transfer (RF / HistGB)** | `0.8969 / 0.8754` | **`0.9127 / 0.9169`** |
