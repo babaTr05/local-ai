@@ -494,7 +494,8 @@ def _load_attack_tree_nodes(tree_path: str):
             if 'node_id' in obj:
                 nid = str(obj['node_id'])
                 all_nodes[nid] = obj
-                if obj.get('mitre_technique_id'):
+                tid_raw = str(obj.get('mitre_technique_id') or '').strip()
+                if tid_raw and tid_raw.upper() not in ('NONE', 'N/A', '-', 'NULL', 'BENIGN') and nid.upper() not in ('ROOT', 'N0'):
                     leaf_nodes[nid] = obj
             for v in obj.values():
                 walk(v)
@@ -712,13 +713,13 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
             }
         tr_p = report['split_prevalence'].get('train', {}).get('attack_rate', 0)
         te_p = report['split_prevalence'].get('test', {}).get('attack_rate', 0)
-        if tr_p > 0 and te_p > tr_p * 1.5 and (te_p - tr_p) > 0.05:
+        if tr_p > 0 and te_p > tr_p * 1.35 and (te_p - tr_p) > 0.02:
             report['categorical_leakage_flags'].append({
                 'column': 'split',
                 'kind': 'inverted_split_prevalence',
                 'train_attack_rate': tr_p,
                 'test_attack_rate': te_p,
-                'note': 'Test split has much higher attack prevalence than train; check generator split counts.'
+                'note': 'Test split has higher attack prevalence than train; enforce train >= val >= test (e.g., train ~11-14%, val ~9-11%, test ~7-10%).'
             })
         # Split temporal containment: attacks in split S must lie inside S's benign [min_ts, max_ts]
         if has_both and 'flow_start_ts' in df.columns:
