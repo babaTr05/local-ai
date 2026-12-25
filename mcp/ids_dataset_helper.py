@@ -721,6 +721,10 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                 'test_attack_rate': te_p,
                 'note': 'Test split has higher attack prevalence than train; enforce train >= val >= test (e.g., train ~11-14%, val ~9-11%, test ~7-10%).'
             })
+        if report['benign_rows'] >= 2000 and 0 < tr_p < 0.06:
+            report['domain_violations'].append(
+                f'Low attack prevalence in train split ({tr_p:.4f} < 0.06 on {report["benign_rows"]} benign rows); scale deterministic per-node split_counts to target ~10-13% train / 9-11% val / 7.5-9.5% test prevalence.'
+            )
         # Split temporal containment: attacks in split S must lie inside S's benign [min_ts, max_ts]
         if has_both and 'flow_start_ts' in df.columns:
             sp_lower = df['split'].astype(str).str.lower()
@@ -752,6 +756,16 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                 if bad_pps > 0 or bad_bps > 0 or bad_burst > 0:
                     report['domain_violations'].append(
                         f'Impossible NIC wire-speed on multi-packet attacks: {bad_pps} rows >200k pps, {bad_bps} rows >10 Gbps (1.25e9 B/s), {bad_burst} rows pack >=100 pkts into <5ms. Scale flood duration realistically (e.g., 0.1-15s).'
+                    )
+
+        # 1b) ICMP port sanity (ICMP has no L4 ports: src_port == 0 and dst_port == 0)
+        if {'protocol', 'src_port', 'dst_port'}.issubset(df.columns):
+            icmp_atk = a_df[a_df['protocol'].astype(str).str.upper() == 'ICMP']
+            if len(icmp_atk) > 0:
+                bad_icmp = int(((icmp_atk['src_port'].astype(int) != 0) | (icmp_atk['dst_port'].astype(int) != 0)).sum())
+                if bad_icmp > 0:
+                    report['invariant_violations'].append(
+                        f'ICMP port violation: {bad_icmp}/{len(icmp_atk)} ICMP attack rows have non-zero src_port/dst_port; set src_port=0 and dst_port=0 for ICMP.'
                     )
 
         # 2) Internal RFC1918 foothold check + disjoint split footholds
@@ -945,7 +959,7 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                     if ports and ports.issubset({53, 123, 5353, 0}):
                         report['domain_violations'].append(f'{tid} Credential Access targets non-auth ports {sorted(ports)}; target real auth/app services (e.g. 445, 389, 88, 443, 8443, 5432, 22, 3389).')
 
-                # T1021.001 RDP / T1021.004 SSH
+                # T1021.001 RDP / T1021.004 SSH / T1021.006 WinRM / T1087.002 LDAP / T1558.003 Kerberoasting
                 elif tid == 'T1021.001':
                     ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
                     if ports != {3389}:
@@ -954,6 +968,18 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                     ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
                     if ports != {22}:
                         report['domain_violations'].append(f'T1021.004 SSH must target port 22 (observed {sorted(ports)}).')
+                elif tid == 'T1021.006':
+                    ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
+                    if not ports or not ports.issubset({5985, 5986}):
+                        report['domain_violations'].append(f'T1021.006 WinRM must target port 5985/5986 (observed {sorted(ports)}).')
+                elif tid == 'T1087.002':
+                    ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
+                    if not ports or not ports.issubset({389, 636, 3268, 3269}):
+                        report['domain_violations'].append(f'T1087.002 Domain Account AD enumeration must target LDAP/GC ports 389/636/3268/3269 (observed {sorted(ports)}).')
+                elif tid == 'T1558.003':
+                    ports = {int(p) for p in g['dst_port'].dropna().unique()} if 'dst_port' in g.columns else set()
+                    if ports != {88}:
+                        report['domain_violations'].append(f'T1558.003 Kerberoasting must target Kerberos KDC port 88 (observed {sorted(ports)}).')
 
                 # T1090 / T1090.001 Internal Proxy: use real proxy port when observed in benign
                 elif tid.startswith('T1090'):
@@ -1115,12 +1141,18 @@ def audit_leakage(path: str, label_col: str = 'label', auc_threshold: float = 0.
                     report['invariant_violations'].append(
                         f'Indistinguishable attacks (under_separable): Behavioral-only RandomForest Test ROC-AUC={rf_auc:.4f} (< 0.65). Do not copy benign rows verbatim; target realistic behavioral signal in 0.80-0.98.'
                     )
-                if rf_info.get('stealth_vs_benign_auc', 0.0) >= 0.995:
+                st_auc = rf_info.get('stealth_vs_benign_auc', 0.0)
+                ns_auc = rf_info.get('noisy_vs_benign_auc', 0.0)
+                if st_auc >= 0.985:
                     report['shortcut_leakage_flags'].append({
                         'column': 'behavioral_rf_stealth',
-                        'single_feature_roc_auc': rf_info['stealth_vs_benign_auc'],
-                        'note': 'Stealth-only vs benign RF Test ROC-AUC >= 0.995; stealth flows are not actually overlapping benign distributions.'
+                        'single_feature_roc_auc': st_auc,
+                        'note': 'Stealth-only vs benign RF Test ROC-AUC >= 0.985; stealth flows must anchor closely (+-15-20%) to matched benign train donors across EVERY technique.'
                     })
+                if st_auc >= 0.93 and ns_auc > 0 and (st_auc > ns_auc + 0.01):
+                    report['domain_violations'].append(
+                        f'Stealth/noisy tier inversion: stealth_vs_benign_auc ({st_auc:.4f}) exceeds noisy_vs_benign_auc ({ns_auc:.4f}); ensure EVERY technique branches explicitly on difficulty_tier with interleaved k % 2 == 0 assignment.'
+                    )
 
     report['shortcut_leakage_flags'].sort(key=lambda x: x['single_feature_roc_auc'], reverse=True)
     report['status'] = (
